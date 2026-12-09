@@ -112,10 +112,22 @@ pub(super) enum ShortcutMode {
 }
 
 impl ShortcutMode {
-    fn action(self, combo: openlogi_core::binding::KeyCombo) -> Action {
+    /// The action the typed shortcut binds in this mode, or `None` when the
+    /// text names nothing this mode can send.
+    ///
+    /// Hold also accepts modifiers with no key (`Ctrl+Alt`), held for as long
+    /// as the button is down. Tap refuses them: a lone modifier tap is never
+    /// what a binding means (see `Action::HoldModifier`).
+    fn action(self, text: &str) -> Option<Action> {
+        if let Ok(combo) = text.parse::<openlogi_core::binding::KeyCombo>() {
+            return Some(match self {
+                Self::Tap => Action::CustomShortcut(combo),
+                Self::Hold => Action::HoldShortcut(combo),
+            });
+        }
         match self {
-            Self::Tap => Action::CustomShortcut(combo),
-            Self::Hold => Action::HoldShortcut(combo),
+            Self::Tap => None,
+            Self::Hold => text.parse().ok().map(Action::HoldModifier),
         }
     }
 }
@@ -1184,9 +1196,9 @@ fn custom_shortcut_editor(
                         .label(tr!("common.add"))
                         .on_click(move |_, window, cx| {
                             let shortcut = submit_input.read(cx).value().to_string();
-                            match shortcut.parse::<openlogi_core::binding::KeyCombo>() {
-                                Ok(combo) => (on_pick)(mode.action(combo), window, cx),
-                                Err(_) => view.update(cx, |view, cx| {
+                            match mode.action(&shortcut) {
+                                Some(action) => (on_pick)(action, window, cx),
+                                None => view.update(cx, |view, cx| {
                                     view.edit_picker_drafts(|drafts| {
                                         drafts.invalid.shortcut = Some(ShortcutError::Unrecognized);
                                     });
@@ -1286,6 +1298,28 @@ mod tests {
                 ButtonId::HapticPanel,
             ]
         );
+    }
+
+    #[test]
+    fn hold_mode_binds_bare_modifiers_and_tap_mode_refuses_them() {
+        assert_eq!(
+            ShortcutMode::Hold.action("Ctrl+Alt"),
+            Some(Action::HoldModifier(
+                "Ctrl+Alt".parse().expect("valid modifiers")
+            ))
+        );
+        assert_eq!(ShortcutMode::Tap.action("Ctrl+Alt"), None);
+        assert_eq!(
+            ShortcutMode::Hold.action("Ctrl+Alt+T"),
+            Some(Action::HoldShortcut("Ctrl+Alt+T".parse().expect("valid chord")))
+        );
+        assert_eq!(
+            ShortcutMode::Tap.action("Ctrl+Alt+T"),
+            Some(Action::CustomShortcut(
+                "Ctrl+Alt+T".parse().expect("valid chord")
+            ))
+        );
+        assert_eq!(ShortcutMode::Hold.action("Ctrl+Nope"), None);
     }
 
     #[test]
