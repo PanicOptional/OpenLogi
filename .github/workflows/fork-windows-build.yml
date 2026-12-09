@@ -1,0 +1,44 @@
+# Unsigned Windows build on GitHub-hosted runners, for forks that cannot use
+# the Namespace runners `build.yml` targets. Run it from the Actions tab
+# ("Run workflow"); the zip appears under the run's Artifacts.
+name: Fork Windows build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # Static CRT, as build.yml does: the exe must not need the VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: cargo build --release -p openlogi-desktop -p openlogi-overlay -p openlogi-agent -p openlogi --target x86_64-pc-windows-msvc
+
+      - name: Stage
+        shell: pwsh
+        run: |
+          $out = "target\x86_64-pc-windows-msvc\release"
+          New-Item -ItemType Directory -Force -Path stage\bin | Out-Null
+          Copy-Item "$out\openlogi-desktop.exe" stage\OpenLogi.exe
+          Copy-Item "$out\openlogi-overlay.exe" stage\openlogi-overlay.exe
+          Copy-Item "$out\openlogi-agent.exe" stage\openlogi-agent.exe
+          Copy-Item "$out\openlogi.exe" stage\bin\openlogi.exe
+          Copy-Item packaging\windows\openlogi-installation.json stage\openlogi-installation.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenLogi-windows-x64
+          path: stage/
+          if-no-files-found: error
