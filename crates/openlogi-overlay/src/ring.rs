@@ -15,9 +15,11 @@ use gpui::{
     prelude::FluentBuilder as _, px, svg,
 };
 use openlogi_core::binding::{Action, ActionRingSize, ActionRingSlot};
-use openlogi_ipc::ActionRingInvocation;
+use openlogi_ipc::{ActionRingInvocation, ActionRingPresentation};
 use openlogi_ui::action_icons::RING_CANCEL_ICON;
 use openlogi_ui::color::{self, neutral};
+use std::collections::BTreeMap;
+use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -28,8 +30,8 @@ use crate::session::{self, ClickAwaySession, ShowingRing};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
     /// The window the ring is drawn in. It is larger than the ring so a
-    /// hovered slot's label fits beside it; everything outside the slots is
-    /// transparent.
+    /// folder's slots can fan out around it and a hovered slot's label fits
+    /// beside it; everything outside the slots is transparent.
     pub(crate) window: f32,
     /// From the centre to each slot's centre.
     radius: f32,
@@ -51,7 +53,7 @@ impl Geometry {
     pub(crate) const fn of(size: ActionRingSize) -> Self {
         match size {
             ActionRingSize::Small => Self {
-                window: 330.0,
+                window: 480.0,
                 radius: 62.0,
                 slot: 36.0,
                 selected_slot: 42.0,
@@ -62,7 +64,7 @@ impl Geometry {
                 cancel_glyph: 12.0,
             },
             ActionRingSize::Medium => Self {
-                window: 360.0,
+                window: 540.0,
                 radius: 76.0,
                 slot: 44.0,
                 selected_slot: 50.0,
@@ -73,7 +75,7 @@ impl Geometry {
                 cancel_glyph: 14.0,
             },
             ActionRingSize::Large => Self {
-                window: 400.0,
+                window: 620.0,
                 radius: 96.0,
                 slot: 54.0,
                 selected_slot: 62.0,
@@ -102,6 +104,125 @@ impl Geometry {
     /// macOS 27). A mid grey at that alpha shifts any desktop colour by under 1%.
     fn footprint(self) -> f32 {
         2.0 * (self.radius + self.selected_slot / 2.0 + LABEL_GAP)
+    }
+
+    /// The footprint of a ring with a folder, out to its fanned-out slots.
+    fn folder_footprint(self) -> f32 {
+        2.0 * (self.folder_radius() + self.selected_slot / 2.0 + LABEL_GAP)
+    }
+
+    /// From the centre to the centre of each slot a folder fans out: one
+    /// grown slot and a gap beyond the ring's own slots.
+    fn folder_radius(self) -> f32 {
+        self.radius + self.selected_slot + FOLDER_GAP
+    }
+
+    /// The angle between neighbouring slots of a fanned-out folder, so two
+    /// grown slots side by side still keep a gap.
+    fn folder_step(self) -> f32 {
+        2.0 * ((self.selected_slot + FOLDER_GAP) / 2.0 / self.folder_radius()).asin()
+    }
+
+    /// How far out from the centre the pointer aims at a fanned-out folder's
+    /// slots rather than the ring's: halfway between the two rings.
+    fn folder_reach(self) -> f32 {
+        f32::midpoint(self.radius, self.folder_radius())
+    }
+}
+
+/// Space between the ring's slots and a fanned-out folder's, and between
+/// neighbouring slots of the folder.
+const FOLDER_GAP: f32 = 10.0;
+
+/// Where a fanned-out folder puts the `index`th of its `count` slots, as a
+/// unit offset from the ring's centre: on an arc centred on the folder's own
+/// slot, in the folder's slot order, clockwise.
+fn folder_slot_offset(
+    folder: ActionRingSlot,
+    index: usize,
+    count: usize,
+    geometry: Geometry,
+) -> (f32, f32) {
+    let (x, y) = folder.unit_offset();
+    let at = |n: usize| f32::from(u8::try_from(n).unwrap_or(u8::MAX));
+    let angle = (at(index) - (at(count) - 1.0) / 2.0).mul_add(geometry.folder_step(), y.atan2(x));
+    let (sin, cos) = angle.sin_cos();
+    (cos, sin)
+}
+
+/// What the pointer `(x, y)` off the ring's centre aims at: a ring slot, as
+/// [`aimed_slot`] finds it, or — with the folder in `expanded` fanned out and
+/// the pointer out past [`Geometry::folder_reach`] in its arc — that folder
+/// and the folder's slot nearest the pointer's direction.
+fn aim(
+    slots: &BTreeMap<ActionRingSlot, ActionRingPresentation>,
+    expanded: Option<ActionRingSlot>,
+    geometry: Geometry,
+    x: f32,
+    y: f32,
+) -> Aim {
+    let fanned = expanded.and_then(|folder| Some((folder, &slots.get(&folder)?.folder)));
+    if let Some((folder, children)) = fanned
+        && !children.is_empty()
+        && x.hypot(y) >= geometry.folder_reach()
+    {
+        let pointer = y.atan2(x);
+        let nearest = children
+            .keys()
+            .enumerate()
+            .map(|(index, &child)| {
+                let (along, across) = folder_slot_offset(folder, index, children.len(), geometry);
+                let apart = (across.atan2(along) - pointer + PI).rem_euclid(TAU) - PI;
+                (child, apart.abs())
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((child, apart)) = nearest
+            && apart <= geometry.folder_step()
+        {
+            return Aim {
+                slot: Some(folder),
+                child: Some(child),
+            };
+        }
+    }
+    Aim {
+        slot: aimed_slot(slots.keys().copied(), geometry, x, y),
+        child: None,
+    }
+}
+
+/// What the pointer aims at: a ring slot, and with `child` set a slot of the
+/// folder fanned out from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Aim {
+    slot: Option<ActionRingSlot>,
+    child: Option<ActionRingSlot>,
+}
+
+/// What a click aimed at `aimed` tells the agent, or nothing for a click on a
+/// folder slot: a folder fans out on hover, so the ring stays open for a
+/// click on one of its slots.
+fn click_command(
+    slots: &BTreeMap<ActionRingSlot, ActionRingPresentation>,
+    session_id: u64,
+    aimed: Aim,
+) -> Option<OverlayCommand> {
+    match aimed {
+        Aim {
+            slot: Some(folder),
+            child: Some(slot),
+        } => Some(OverlayCommand::ActivateInFolder {
+            session_id,
+            folder,
+            slot,
+        }),
+        Aim {
+            slot: Some(slot), ..
+        } if slots.get(&slot).is_some_and(ActionRingPresentation::is_folder) => None,
+        Aim {
+            slot: Some(slot), ..
+        } => Some(OverlayCommand::Activate { session_id, slot }),
+        Aim { slot: None, .. } => Some(OverlayCommand::Cancel { session_id }),
     }
 }
 
@@ -313,19 +434,25 @@ struct LabelPlace {
 
 impl LabelPlace {
     fn of(slot: ActionRingSlot, geometry: Geometry) -> Self {
+        Self::at(slot.unit_offset(), geometry.radius, geometry)
+    }
+
+    /// The label of a slot whose centre lies `distance` from the ring's
+    /// centre along the unit offset `(x, y)`: a ring slot, or one a folder
+    /// fanned out.
+    fn at((x, y): (f32, f32), distance: f32, geometry: Geometry) -> Self {
         let centre = geometry.window / 2.0;
-        let (x, y) = slot.unit_offset();
         let horizontal = Grow::away_from_centre(x);
         let ((anchor_x, anchor_y), vertical) = if Grow::away_from_centre(y) == Grow::Centred {
             (
                 (
-                    centre + x * (geometry.radius + LABEL_GAP),
-                    centre - geometry.selected_slot / 2.0 - LABEL_GAP,
+                    centre + x * (distance + LABEL_GAP),
+                    centre + y * distance - geometry.selected_slot / 2.0 - LABEL_GAP,
                 ),
                 Grow::Before,
             )
         } else {
-            let reach = geometry.radius + geometry.selected_slot / 2.0 + LABEL_GAP;
+            let reach = distance + geometry.selected_slot / 2.0 + LABEL_GAP;
             (
                 (centre + x * reach, centre + y * reach),
                 Grow::away_from_centre(y),
@@ -412,6 +539,8 @@ struct ActiveRing {
     invocation: ActionRingInvocation,
     commands: mpsc::UnboundedSender<OverlayCommand>,
     hovered: Option<ActionRingSlot>,
+    /// The highlighted slot of the folder fanned out from `hovered`.
+    hovered_child: Option<ActionRingSlot>,
     /// Publishes click-away identity for exactly this active session's lifetime.
     _showing: ShowingRing,
 }
@@ -422,74 +551,114 @@ impl ActiveRing {
     }
 
     fn hover(&mut self, slot: Option<ActionRingSlot>) -> bool {
-        if self.hovered == slot {
+        self.aim_at(Aim { slot, child: None })
+    }
+
+    /// Highlight what `aim` names, and tell the agent when that changes.
+    /// Answers whether it changed.
+    fn aim_at(&mut self, aim: Aim) -> bool {
+        if self.hovered == aim.slot && self.hovered_child == aim.child {
             return false;
         }
-        self.hovered = slot;
-        let _ = self.commands.send(OverlayCommand::Hover {
-            session_id: self.invocation.session_id,
-            slot,
-        });
+        self.hovered = aim.slot;
+        self.hovered_child = aim.child;
+        let session_id = self.invocation.session_id;
+        let command = match aim {
+            Aim {
+                slot: Some(folder),
+                child: Some(slot),
+            } => OverlayCommand::HoverInFolder {
+                session_id,
+                folder,
+                slot,
+            },
+            Aim { slot, .. } => OverlayCommand::Hover { session_id, slot },
+        };
+        let _ = self.commands.send(command);
         true
+    }
+
+    /// The folder slot whose slots are fanned out: the hovered slot, when it
+    /// is a folder.
+    fn expanded_folder(&self) -> Option<ActionRingSlot> {
+        self.hovered.filter(|slot| {
+            self.invocation
+                .slots
+                .get(slot)
+                .is_some_and(ActionRingPresentation::is_folder)
+        })
     }
 
     fn slot_element(&self, slot: ActionRingSlot, colors: RingColors) -> Option<gpui::AnyElement> {
         let presentation = self.invocation.slots.get(&slot)?;
-        let icon_path = presentation.icon.asset_path();
-        let selected = self.hovered == Some(slot);
         let geometry = self.geometry();
-        let (size, glyph_size, glyph) = if selected {
-            (
-                geometry.selected_slot,
-                geometry.selected_glyph,
-                SELECTED_GLYPH,
-            )
-        } else {
-            (geometry.slot, geometry.glyph, colors.glyph)
+        Some(disc_element(
+            presentation,
+            slot.unit_offset(),
+            geometry.radius,
+            // A folder stays lit while one of its slots is highlighted.
+            self.hovered == Some(slot),
+            colors,
+            geometry,
+        ))
+    }
+
+    /// The slots of the fanned-out folder, if any, on their arc.
+    fn folder_elements(&self, colors: RingColors) -> Vec<gpui::AnyElement> {
+        let geometry = self.geometry();
+        let Some(folder) = self.expanded_folder() else {
+            return Vec::new();
         };
-        // A hovered slot grows around the centre it rests on.
-        let (left, top) = slot.placement(geometry.window, geometry.radius, size);
-        Some(
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .size(px(size))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .map(|slot| {
-                    if selected {
-                        // The chosen slot glows in its own colour, fading out
-                        // into the desktop; the others stay crisp.
-                        let fill = color::accent_at_lightness(SELECTED_FILL_L);
-                        slot.border_2()
-                            .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
-                            .bg(fill)
-                            .shadow(vec![BoxShadow {
-                                color: fill.alpha(SELECTED_GLOW_ALPHA),
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(geometry.halo),
-                                spread_radius: px(geometry.halo / 4.0),
-                                inset: false,
-                            }])
-                    } else {
-                        slot.bg(colors.slot)
-                    }
-                })
-                .child(svg().path(icon_path).size(px(glyph_size)).text_color(glyph))
-                .into_any_element(),
-        )
+        let Some(children) = self.invocation.slots.get(&folder).map(|shown| &shown.folder) else {
+            return Vec::new();
+        };
+        children
+            .iter()
+            .enumerate()
+            .map(|(index, (&child, presentation))| {
+                disc_element(
+                    presentation,
+                    folder_slot_offset(folder, index, children.len(), geometry),
+                    geometry.folder_radius(),
+                    self.hovered_child == Some(child),
+                    colors,
+                    geometry,
+                )
+            })
+            .collect()
+    }
+
+    /// Where the label of the highlighted slot goes, and its presentation.
+    fn hovered_presentation(&self) -> Option<(LabelPlace, &ActionRingPresentation)> {
+        let geometry = self.geometry();
+        let slot = self.hovered?;
+        let presentation = self.invocation.slots.get(&slot)?;
+        let Some(child) = self.hovered_child else {
+            return Some((LabelPlace::of(slot, geometry), presentation));
+        };
+        let index = presentation.folder.keys().position(|&shown| shown == child)?;
+        let offset = folder_slot_offset(slot, index, presentation.folder.len(), geometry);
+        Some((
+            LabelPlace::at(offset, geometry.folder_radius(), geometry),
+            presentation.folder.get(&child)?,
+        ))
     }
 
     /// The ring's square panel. Both placements anchor this same element.
     fn panel(&self, colors: RingColors) -> Div {
         let geometry = self.geometry();
         let window = geometry.window;
-        let footprint = geometry.footprint();
-        let hovered_label = self.hovered.and_then(|slot| {
-            let presentation = self.invocation.slots.get(&slot)?;
+        let footprint = if self
+            .invocation
+            .slots
+            .values()
+            .any(ActionRingPresentation::is_folder)
+        {
+            geometry.folder_footprint()
+        } else {
+            geometry.footprint()
+        };
+        let hovered_label = self.hovered_presentation().map(|(place, presentation)| {
             // User-authored labels render verbatim: passing them through the
             // localization table would translate any label that happens to
             // collide with a known key ("Copy" → "Copier" under fr).
@@ -500,11 +669,12 @@ impl ActiveRing {
             } else {
                 presentation.label.clone()
             };
-            Some((slot, SharedString::from(label)))
+            (place, SharedString::from(label))
         });
         let slots = ActionRingSlot::ALL
             .into_iter()
             .filter_map(|slot| self.slot_element(slot, colors))
+            .chain(self.folder_elements(colors))
             .collect::<Vec<_>>();
 
         div()
@@ -548,14 +718,66 @@ impl ActiveRing {
                             .text_color(colors.cancel_glyph),
                     ),
             )
-            .when_some(hovered_label, |ring, (slot, label)| {
-                ring.child(label_element(
-                    LabelPlace::of(slot, geometry),
-                    label,
-                    geometry,
-                ))
+            .when_some(hovered_label, |ring, (place, label)| {
+                ring.child(label_element(place, label, geometry))
             })
     }
+}
+
+/// One slot's disc, centred `distance` from the ring's centre along the unit
+/// offset `(x, y)`; a highlighted one grows and glows.
+fn disc_element(
+    presentation: &ActionRingPresentation,
+    (x, y): (f32, f32),
+    distance: f32,
+    selected: bool,
+    colors: RingColors,
+    geometry: Geometry,
+) -> gpui::AnyElement {
+    let icon_path = presentation.icon.asset_path();
+    let (size, glyph_size, glyph) = if selected {
+        (
+            geometry.selected_slot,
+            geometry.selected_glyph,
+            SELECTED_GLYPH,
+        )
+    } else {
+        (geometry.slot, geometry.glyph, colors.glyph)
+    };
+    // A hovered slot grows around the centre it rests on.
+    let centre = geometry.window / 2.0;
+    let left = x.mul_add(distance, centre) - size / 2.0;
+    let top = y.mul_add(distance, centre) - size / 2.0;
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .map(|slot| {
+            if selected {
+                // The chosen slot glows in its own colour, fading out into
+                // the desktop; the others stay crisp.
+                let fill = color::accent_at_lightness(SELECTED_FILL_L);
+                slot.border_2()
+                    .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
+                    .bg(fill)
+                    .shadow(vec![BoxShadow {
+                        color: fill.alpha(SELECTED_GLOW_ALPHA),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(geometry.halo),
+                        spread_radius: px(geometry.halo / 4.0),
+                        inset: false,
+                    }])
+            } else {
+                slot.bg(colors.slot)
+            }
+        })
+        .child(svg().path(icon_path).size(px(glyph_size)).text_color(glyph))
+        .into_any_element()
 }
 
 enum RingState {
@@ -620,6 +842,7 @@ impl RingView {
                 invocation,
                 commands,
                 hovered: None,
+                hovered_child: None,
                 _showing: showing,
             }),
             placement,
@@ -692,6 +915,7 @@ impl RingView {
             invocation,
             commands,
             hovered: None,
+            hovered_child: None,
             _showing: showing,
         });
         window.set_window_title(&window_title());
@@ -922,7 +1146,8 @@ impl Render for RingView {
                     .child(active.panel(colors))
             });
         let click_pointer = self.pointer.clone();
-        let filled: Vec<_> = active.invocation.slots.keys().copied().collect();
+        let shown = active.invocation.slots.clone();
+        let expanded = active.expanded_folder();
         let cancel_commands = active.commands.clone();
         let click_view = cx.entity();
         let cancel_view = click_view.clone();
@@ -953,8 +1178,14 @@ impl Render for RingView {
                 ) else {
                     return;
                 };
-                let aimed = aimed_slot(active.invocation.slots.keys().copied(), geometry, x, y);
-                if active.hover(aimed) {
+                let aimed = aim(
+                    &active.invocation.slots,
+                    active.expanded_folder(),
+                    geometry,
+                    x,
+                    y,
+                );
+                if active.aim_at(aimed) {
                     cx.notify();
                 }
             }))
@@ -969,10 +1200,10 @@ impl Render for RingView {
                     window,
                     event.position(),
                 )
-                .and_then(|(x, y)| aimed_slot(filled.iter().copied(), geometry, x, y));
-                let command = match aimed {
-                    Some(slot) => OverlayCommand::Activate { session_id, slot },
-                    None => OverlayCommand::Cancel { session_id },
+                .map(|(x, y)| aim(&shown, expanded, geometry, x, y))
+                .unwrap_or_default();
+                let Some(command) = click_command(&shown, session_id, aimed) else {
+                    return;
                 };
                 let _ = root_commands.send(command);
                 session::dismiss_from_window(cx, window, &click_view, session_id);
@@ -1209,12 +1440,12 @@ mod tests {
         };
         assert_eq!(
             at_pointer(ActionRingSize::Medium),
-            Some(point(px(720.0), px(320.0)))
+            Some(point(px(630.0), px(230.0)))
         );
-        // A large ring's panel is 400 pt across.
+        // A large ring's panel is 620 pt across.
         assert_eq!(
             at_pointer(ActionRingSize::Large),
-            Some(point(px(700.0), px(300.0)))
+            Some(point(px(590.0), px(190.0)))
         );
     }
 
@@ -1227,7 +1458,7 @@ mod tests {
                 Some(point(px(4.0), px(1076.0))),
                 Size::new(px(1920.0), px(1080.0))
             ),
-            Some(point(px(0.0), px(720.0)))
+            Some(point(px(0.0), px(540.0)))
         );
     }
 
@@ -1296,11 +1527,165 @@ mod tests {
                     label: "Copy".to_string(),
                     literal: true,
                     icon: ActionRingIcon::Copy,
+                    folder: BTreeMap::new(),
                 },
             )]
             .into(),
             language: None,
             size,
+        }
+    }
+
+    fn shown(label: &str) -> ActionRingPresentation {
+        ActionRingPresentation {
+            label: label.to_string(),
+            literal: true,
+            icon: ActionRingIcon::Copy,
+            folder: BTreeMap::new(),
+        }
+    }
+
+    /// A ring with a folder of four slots in `Right` and Cut in `Top`.
+    fn folder_slots() -> BTreeMap<ActionRingSlot, ActionRingPresentation> {
+        let mut folder = shown("Folder");
+        folder.icon = ActionRingIcon::Folder;
+        folder.folder = [
+            ActionRingSlot::Top,
+            ActionRingSlot::Right,
+            ActionRingSlot::Bottom,
+            ActionRingSlot::Left,
+        ]
+        .into_iter()
+        .map(|slot| (slot, shown("child")))
+        .collect();
+        BTreeMap::from([
+            (ActionRingSlot::Top, shown("Cut")),
+            (ActionRingSlot::Right, folder),
+        ])
+    }
+
+    /// With a folder fanned out, the pointer past the halfway ring aims at
+    /// the folder's slot in its direction; nearer in, or outside the arc, it
+    /// aims at a ring slot as before.
+    #[test]
+    fn the_pointer_aims_at_a_fanned_out_folders_slots() {
+        let slots = folder_slots();
+        let folder = Some(ActionRingSlot::Right);
+        let aim_at = |expanded, x: f32, y: f32| aim(&slots, expanded, MEDIUM, x, y);
+        let on_arc = |index| {
+            let (x, y) = folder_slot_offset(ActionRingSlot::Right, index, 4, MEDIUM);
+            (x * MEDIUM.folder_radius(), y * MEDIUM.folder_radius())
+        };
+
+        for (index, child) in [
+            ActionRingSlot::Top,
+            ActionRingSlot::Right,
+            ActionRingSlot::Bottom,
+            ActionRingSlot::Left,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (x, y) = on_arc(index);
+            assert_eq!(
+                aim_at(folder, x, y),
+                Aim {
+                    slot: folder,
+                    child: Some(child)
+                },
+                "slot {index} of the folder"
+            );
+            assert_eq!(
+                aim_at(None, x, y).child,
+                None,
+                "a folder that is not fanned out offers none of its slots"
+            );
+        }
+        // On the ring itself the folder slot stays aimed at.
+        assert_eq!(
+            aim_at(folder, MEDIUM.radius, 0.0),
+            Aim {
+                slot: folder,
+                child: None
+            }
+        );
+        // Far out above the ring, outside the arc, the top slot is aimed at.
+        assert_eq!(
+            aim_at(folder, 0.0, -MEDIUM.folder_radius()),
+            Aim {
+                slot: Some(ActionRingSlot::Top),
+                child: None
+            }
+        );
+    }
+
+    /// A click on a folder's slot runs it, and a click on the folder itself
+    /// keeps the ring open.
+    #[test]
+    fn a_click_runs_a_folders_slot_and_ignores_the_folder() {
+        let slots = folder_slots();
+        let folder = Some(ActionRingSlot::Right);
+        assert_eq!(
+            click_command(
+                &slots,
+                7,
+                Aim {
+                    slot: folder,
+                    child: Some(ActionRingSlot::Bottom)
+                }
+            ),
+            Some(OverlayCommand::ActivateInFolder {
+                session_id: 7,
+                folder: ActionRingSlot::Right,
+                slot: ActionRingSlot::Bottom
+            })
+        );
+        assert_eq!(
+            click_command(
+                &slots,
+                7,
+                Aim {
+                    slot: folder,
+                    child: None
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            click_command(&slots, 7, Aim::default()),
+            Some(OverlayCommand::Cancel { session_id: 7 })
+        );
+    }
+
+    /// A fanned-out folder's slots, grown and with their labels, stay in the
+    /// window wherever the folder sits and however many slots it has.
+    #[test]
+    fn a_fanned_out_folder_stays_in_the_window() {
+        for size in ActionRingSize::ALL {
+            let geometry = Geometry::of(size);
+            let window = geometry.window;
+            for folder in ActionRingSlot::ALL {
+                for count in 1..=8 {
+                    for index in 0..count {
+                        let offset = folder_slot_offset(folder, index, count, geometry);
+                        let reach = geometry.folder_radius() + geometry.selected_slot / 2.0;
+                        let (x, y) = (offset.0 * reach, offset.1 * reach);
+                        assert!(
+                            x.abs() <= window / 2.0 && y.abs() <= window / 2.0,
+                            "{size:?}: slot {index} of {count} from {folder:?} leaves the window"
+                        );
+                        let place = LabelPlace::at(offset, geometry.folder_radius(), geometry);
+                        assert!(
+                            place.left >= 0.0
+                                && place.top >= 0.0
+                                && place.left + place.width <= window
+                                && place.top + LABEL_MAX_HEIGHT <= window
+                                && place.width >= 80.0,
+                            "{size:?}: the label of slot {index} of {count} from {folder:?}: {place:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

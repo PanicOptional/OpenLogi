@@ -1603,6 +1603,26 @@ impl Agent for MockAgent {
     ) -> Result<(), ActionRingCommandError> {
         Err(ActionRingCommandError::SessionNotFound)
     }
+
+    async fn action_ring_hover_in_folder(
+        self,
+        _: Context,
+        _session_id: u64,
+        _folder: ActionRingSlot,
+        _slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        Err(ActionRingCommandError::SessionNotFound)
+    }
+
+    async fn action_ring_activate_in_folder(
+        self,
+        _: Context,
+        _session_id: u64,
+        _folder: ActionRingSlot,
+        _slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        Err(ActionRingCommandError::SessionNotFound)
+    }
 }
 
 #[cfg(test)]

@@ -601,11 +601,39 @@ impl Agent for AgentServer {
     ) -> Result<(), ActionRingCommandError> {
         self.action_ring.unhover(session_id)
     }
+
+    async fn action_ring_hover_in_folder(
+        self,
+        _: Context,
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        if let Some(hover) = self.action_ring.hover_in_folder(session_id, folder, slot)? {
+            self.ring_haptics
+                .play(hover.haptic_route, HapticWaveform::SubtleCollision, "hover");
+        }
+        Ok(())
+    }
+
+    async fn action_ring_activate_in_folder(
+        self,
+        _: Context,
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        let choice = self
+            .action_ring
+            .activate_in_folder(session_id, folder, slot)?;
+        apply_ring_choice(&self.dispatcher, &self.ring_haptics, choice);
+        Ok(())
+    }
 }
 
 /// Carry out what choosing a ring slot did, whether a click on the overlay or
-/// the release of a held trigger chose it: run its action, hand the haptic
-/// session over to an opened folder, or end it for a ring that closed.
+/// the release of a held trigger chose it: run its action, or end the haptic
+/// session of a ring that closed on an empty folder.
 pub(crate) fn apply_ring_choice(
     dispatcher: &ActionDispatcher,
     haptics: &RingHapticPlayer,
@@ -616,17 +644,6 @@ pub(crate) fn apply_ring_choice(
             session_id,
             activation,
         } => run_ring_activation(dispatcher, haptics, session_id, activation),
-        ActionRingChoice::OpenedFolder {
-            closed,
-            opened,
-            haptic_route,
-        } => {
-            haptics.end_session(closed);
-            haptics.begin_session(opened, haptic_route.clone());
-            // After the handover: arming the new session clears the play
-            // slot, which would drop a buzz queued before it.
-            haptics.play(haptic_route, HapticWaveform::SubtleCollision, "folder");
-        }
         ActionRingChoice::Closed { session_id } => haptics.end_session(session_id),
     }
 }

@@ -194,6 +194,10 @@ pub use succession::Identity;
 ///      and `ActionRingIcon::{Channel1, Channel2, Channel3}` appended after
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
+///      `ActionRingPresentation::folder` appended, and
+///      `Agent::{action_ring_hover_in_folder, action_ring_activate_in_folder}`
+///      appended after `action_ring_unhover` — Actions Ring folders, whose
+///      slots fan out beside the folder while it is hovered.
 pub const PROTOCOL_VERSION: u32 = 46;
 
 /// Environment variable through which the agent hands a supervised helper the
@@ -821,6 +825,18 @@ pub struct ActionRingPresentation {
     pub literal: bool,
     /// Fully resolved icon; the overlay does not need the executable action.
     pub icon: ActionRingIcon,
+    /// For a folder slot, the slots that fan out beside it while it is
+    /// hovered; empty for an action. Folders are one level deep, so a
+    /// child's own `folder` is always empty.
+    pub folder: BTreeMap<ActionRingSlot, ActionRingPresentation>,
+}
+
+impl ActionRingPresentation {
+    /// Whether this slot is a folder rather than an action.
+    #[must_use]
+    pub fn is_folder(&self) -> bool {
+        !self.folder.is_empty()
+    }
 }
 
 /// One request for the overlay helper to display an Actions Ring.
@@ -1263,4 +1279,18 @@ pub trait Agent {
     /// held trigger cancels instead of choosing the slot last reported by
     /// [`Agent::action_ring_hover`].
     async fn action_ring_unhover(session_id: u64) -> Result<(), ActionRingCommandError>;
+    /// Report the highlighted slot `slot` of the folder in ring slot `folder`,
+    /// the counterpart of [`Agent::action_ring_hover`] for a fanned-out folder.
+    async fn action_ring_hover_in_folder(
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError>;
+    /// Execute the snapshotted action in `slot` of the folder in ring slot
+    /// `folder` and consume the session.
+    async fn action_ring_activate_in_folder(
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError>;
 }

@@ -550,22 +550,44 @@ fn action_ring_types() {
                     label: "Cut".to_string(),
                     literal: false,
                     icon: ActionRingIcon::Keyboard,
+                    folder: BTreeMap::new(),
                 },
             )]),
             language: Some("fr".to_string()),
             size: ActionRingSize::Large,
         },
         // The size is one trailing byte after the locale.
-        "2a01000343757400070102667202",
+        "2a0100034375740007000102667202",
     );
-    // The literal flag is one byte between label and icon.
+    // The literal flag is one byte between label and icon, and an action's
+    // empty folder one trailing byte.
     assert_wire(
         &ActionRingPresentation {
             label: "Cut".to_string(),
             literal: true,
             icon: ActionRingIcon::Keyboard,
+            folder: BTreeMap::new(),
         },
-        "034375740107",
+        "03437574010700",
+    );
+    // A folder carries its slots after the icon.
+    assert_wire(
+        &ActionRingPresentation {
+            label: "Media".to_string(),
+            literal: true,
+            icon: ActionRingIcon::Folder,
+            folder: BTreeMap::from([(
+                ActionRingSlot::Right,
+                ActionRingPresentation {
+                    label: "Cut".to_string(),
+                    literal: false,
+                    icon: ActionRingIcon::Keyboard,
+                    folder: BTreeMap::new(),
+                },
+            )]),
+        },
+        // label, literal, icon 0x29, one slot: Right (02) → Cut.
+        "054d656469610129010203437574000700",
     );
     assert_wire(&ActionRingSize::Small, "00");
     assert_wire(&ActionRingSize::Large, "02");
@@ -592,6 +614,23 @@ fn action_ring_types() {
     assert_wire(&ActionRingCommandError::SlotEmpty, "01");
     // Appended after the Flow pairing methods.
     assert_wire(&AgentRequest::ActionRingUnhover { session_id: 7 }, "3907");
+    // The folder calls follow it: session, folder slot (Left), slot (TopRight).
+    assert_wire(
+        &AgentRequest::ActionRingHoverInFolder {
+            session_id: 42,
+            folder: ActionRingSlot::Left,
+            slot: ActionRingSlot::TopRight,
+        },
+        "3a2a0601",
+    );
+    assert_wire(
+        &AgentRequest::ActionRingActivateInFolder {
+            session_id: 42,
+            folder: ActionRingSlot::Left,
+            slot: ActionRingSlot::TopRight,
+        },
+        "3b2a0601",
+    );
     assert_wire(&HidppOperation::WriteFnLock, "0c");
     assert_wire(&HidppOperation::PlayHaptic, "0e");
     assert_wire(&HidppOperation::ReadFnLock, "0f");

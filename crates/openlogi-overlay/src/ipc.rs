@@ -42,11 +42,27 @@ pub(crate) enum OverlayCommand {
     Cancel {
         session_id: u64,
     },
+    /// The pointer moved onto `slot` of the folder fanned out from ring slot
+    /// `folder`.
+    HoverInFolder {
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    },
+    /// `slot` of the folder fanned out from ring slot `folder` was chosen.
+    ActivateInFolder {
+        session_id: u64,
+        folder: ActionRingSlot,
+        slot: ActionRingSlot,
+    },
 }
 
 impl OverlayCommand {
     pub(crate) const fn is_terminal(self) -> bool {
-        matches!(self, Self::Activate { .. } | Self::Cancel { .. })
+        matches!(
+            self,
+            Self::Activate { .. } | Self::ActivateInFolder { .. } | Self::Cancel { .. }
+        )
     }
 }
 
@@ -458,8 +474,13 @@ async fn observe<T: Stamped>(
 fn coalesce_command(current: OverlayCommand, next: OverlayCommand) -> OverlayCommand {
     match (next, current) {
         (
-            OverlayCommand::Hover { session_id, .. },
+            OverlayCommand::Hover { session_id, .. }
+            | OverlayCommand::HoverInFolder { session_id, .. },
             OverlayCommand::Activate {
+                session_id: closing,
+                ..
+            }
+            | OverlayCommand::ActivateInFolder {
                 session_id: closing,
                 ..
             }
@@ -494,6 +515,22 @@ async fn send_command(client: &AgentClient, command: OverlayCommand) -> bool {
         OverlayCommand::Cancel { session_id } => {
             client.action_ring_cancel(ctx, session_id).await.is_ok()
         }
+        OverlayCommand::HoverInFolder {
+            session_id,
+            folder,
+            slot,
+        } => client
+            .action_ring_hover_in_folder(ctx, session_id, folder, slot)
+            .await
+            .is_ok(),
+        OverlayCommand::ActivateInFolder {
+            session_id,
+            folder,
+            slot,
+        } => client
+            .action_ring_activate_in_folder(ctx, session_id, folder, slot)
+            .await
+            .is_ok(),
     }
 }
 

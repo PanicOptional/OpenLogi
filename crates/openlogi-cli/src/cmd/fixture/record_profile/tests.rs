@@ -459,6 +459,26 @@ impl Agent for TestAgent {
         unreachable!("profile capture must not drive the Actions Ring")
     }
 
+    async fn action_ring_hover_in_folder(
+        self,
+        _: TarpcContext,
+        _session_id: u64,
+        _folder: ActionRingSlot,
+        _slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        unreachable!("profile capture must not drive the Actions Ring")
+    }
+
+    async fn action_ring_activate_in_folder(
+        self,
+        _: TarpcContext,
+        _session_id: u64,
+        _folder: ActionRingSlot,
+        _slot: ActionRingSlot,
+    ) -> Result<(), ActionRingCommandError> {
+        unreachable!("profile capture must not drive the Actions Ring")
+    }
+
     async fn reload_saved_config(
         self,
         _: TarpcContext,
