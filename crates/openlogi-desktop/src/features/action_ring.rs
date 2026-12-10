@@ -24,10 +24,12 @@ use openlogi_core::binding::{
 };
 use openlogi_ui::action_icons::RING_CANCEL_ICON;
 
+use std::rc::Rc;
+
 use self::action_icons::action_icon_path;
-use self::editor::{PowerUserInputs, action_library};
+use self::editor::{OpenFolder, PowerUserInputs, SlotInputs, action_library};
 use crate::features::keyboard::editors::{PowerUserKind, text_editor_placeholder};
-use crate::state::{AppState, StateEvent};
+use crate::state::{AppState, RingSlotPath, StateEvent};
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{Toggle, stacked_row, toggle_row};
 use crate::ui::theme::{self, Palette, PressableStyle as _, SelectableStyle as _, Typography as _};
@@ -37,8 +39,12 @@ use crate::ui::theme::{self, Palette, PressableStyle as _, SelectableStyle as _,
 pub struct ActionRingPanel {
     focus_handle: FocusHandle,
     selected_slot: ActionRingSlot,
+    /// The ring slot whose folder the preview shows, or `None` for the ring.
+    /// `selected_slot` is then a slot of that folder.
+    open_folder: Option<ActionRingSlot>,
     application_input: Option<Entity<InputState>>,
     shortcut_input: Option<Entity<InputState>>,
+    label_input: Option<Entity<InputState>>,
     type_text_input: Option<Entity<InputState>>,
     applescript_input: Option<Entity<InputState>>,
     shell_command_input: Option<Entity<InputState>>,
@@ -55,8 +61,10 @@ impl ActionRingPanel {
         Self {
             focus_handle: cx.focus_handle(),
             selected_slot: ActionRingSlot::Top,
+            open_folder: None,
             application_input: None,
             shortcut_input: None,
+            label_input: None,
             type_text_input: None,
             applescript_input: None,
             shell_command_input: None,
@@ -65,8 +73,39 @@ impl ActionRingPanel {
         }
     }
 
-    /// Get-or-create the three Power User text inputs, split out of `render`
-    /// to keep it under clippy's line budget.
+    /// Show the folder in ring slot `folder`, or with `None` go back to the
+    /// ring with that folder's slot selected.
+    fn show_folder(&mut self, folder: Option<ActionRingSlot>) {
+        if let Some(previous) = self.open_folder.filter(|_| folder.is_none()) {
+            self.selected_slot = previous;
+        } else if folder.is_some() {
+            self.selected_slot = ActionRingSlot::Top;
+        }
+        self.open_folder = folder;
+    }
+
+    /// Get-or-create every text input of the slot editor, split out of
+    /// `render` to keep it under clippy's line budget.
+    fn slot_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SlotInputs {
+        SlotInputs {
+            application: editor_input(
+                &mut self.application_input,
+                tr!("action_ring.application_folder_path_or_url"),
+                window,
+                cx,
+            ),
+            shortcut: editor_input(
+                &mut self.shortcut_input,
+                tr!("action_ring.shortcut_e_g_cmd_plus_shift_plus_p"),
+                window,
+                cx,
+            ),
+            label: editor_input(&mut self.label_input, tr!("common.rename"), window, cx),
+            power_user: self.power_user_inputs(window, cx),
+        }
+    }
+
+    /// Get-or-create the three Power User text inputs.
     fn power_user_inputs(
         &mut self,
         window: &mut Window,
@@ -105,21 +144,26 @@ impl Render for ActionRingPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = theme::palette(cx);
         let (ring, layout) = action_ring_editor_state(cx);
+        // A folder that is gone — its slot was cleared or given an action —
+        // leaves the preview on the ring.
+        if self
+            .open_folder
+            .is_some_and(|folder| layout.folder(folder).is_none())
+        {
+            self.open_folder = None;
+        }
+        let shown = match self.open_folder.and_then(|folder| layout.folder(folder)) {
+            Some(folder) => folder.to_layout(),
+            None => layout.clone(),
+        };
+        let path = RingSlotPath {
+            folder: self.open_folder,
+            slot: self.selected_slot,
+        };
         let haptics_supported = current_device_supports_haptics(cx);
-        let application_input = editor_input(
-            &mut self.application_input,
-            tr!("action_ring.application_folder_path_or_url"),
-            window,
-            cx,
-        );
-        let shortcut_input = editor_input(
-            &mut self.shortcut_input,
-            tr!("action_ring.shortcut_e_g_cmd_plus_shift_plus_p"),
-            window,
-            cx,
-        );
-        let power_user = self.power_user_inputs(window, cx);
+        let inputs = self.slot_inputs(window, cx);
         let view = cx.entity();
+        let open_folder = open_selected_folder(&view);
 
         v_flex()
             .w_full()
@@ -157,15 +201,20 @@ impl Render for ActionRingPanel {
                             .flex_none()
                             .w(px(PREVIEW_SIZE))
                             .gap_4()
-                            .child(ring_preview(&layout, self.selected_slot, &view, pal))
+                            .child(ring_preview(
+                                &shown,
+                                self.selected_slot,
+                                self.open_folder.is_some(),
+                                &view,
+                                pal,
+                            ))
                             .child(ring_switches(&ring, haptics_supported, pal, cx)),
                     )
                     .child(action_library(
-                        self.selected_slot,
-                        layout.slots.get(&self.selected_slot),
-                        &application_input,
-                        &shortcut_input,
-                        &power_user,
+                        path,
+                        shown.slots.get(&self.selected_slot),
+                        &inputs,
+                        &open_folder,
                         &self.library_scroll,
                         pal,
                     )),
@@ -216,6 +265,18 @@ fn ring_switches(
                     }),
             ))
         })
+}
+
+/// What the slot editor's Open button does: show the selected slot's folder.
+fn open_selected_folder(view: &Entity<ActionRingPanel>) -> OpenFolder {
+    let view = view.clone();
+    Rc::new(move |cx| {
+        view.update(cx, |panel, cx| {
+            let slot = panel.selected_slot;
+            panel.show_folder(Some(slot));
+            cx.notify();
+        });
+    })
 }
 
 fn action_ring_editor_state(cx: &Context<ActionRingPanel>) -> (ActionRingConfig, ActionRingLayout) {
@@ -288,6 +349,7 @@ const PREVIEW_SLOT_SIZE: f32 = 50.0;
 fn ring_preview(
     layout: &ActionRingLayout,
     selected_slot: ActionRingSlot,
+    in_folder: bool,
     view: &Entity<ActionRingPanel>,
     pal: Palette,
 ) -> impl IntoElement {
@@ -306,26 +368,11 @@ fn ring_preview(
                 .border_color(pal.border)
                 .bg(pal.panel),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(PREVIEW_SIZE / 2.0 - 24.0))
-                .top(px(PREVIEW_SIZE / 2.0 - 24.0))
-                .size(px(48.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(pal.muted)
-                // An `svg` paints only with its own text colour.
-                .child(
-                    svg()
-                        .path(RING_CANCEL_ICON)
-                        .size(px(20.0))
-                        .flex_none()
-                        .text_color(pal.text_muted),
-                ),
-        )
+        .child(if in_folder {
+            back_button(view, pal).into_any_element()
+        } else {
+            preview_centre(RING_CANCEL_ICON, pal).into_any_element()
+        })
         .children(ActionRingSlot::ALL.into_iter().map(|slot| {
             slot_button(
                 slot,
@@ -335,6 +382,62 @@ fn ring_preview(
                 pal,
             )
         }))
+}
+
+/// The ring's centre in the preview: the cancel glyph the ring itself shows.
+fn preview_centre(icon: &'static str, pal: Palette) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(PREVIEW_SIZE / 2.0 - 24.0))
+        .top(px(PREVIEW_SIZE / 2.0 - 24.0))
+        .size(px(48.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(pal.muted)
+        // An `svg` paints only with its own text colour.
+        .child(
+            svg()
+                .path(icon)
+                .size(px(20.0))
+                .flex_none()
+                .text_color(pal.text_muted),
+        )
+}
+
+/// The centre while a folder is shown: back to the ring, with the folder's
+/// own slot selected.
+fn back_button(view: &Entity<ActionRingPanel>, pal: Palette) -> impl IntoElement {
+    let view = view.clone();
+    let label = tr!("actions.back");
+    BaseButton::new("action-ring-folder-back")
+        .absolute()
+        .left(px(PREVIEW_SIZE / 2.0 - 24.0))
+        .top(px(PREVIEW_SIZE / 2.0 - 24.0))
+        .size(px(48.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(pal.muted)
+        .cursor_pointer()
+        .accessibility_label(label.clone())
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+        .child(
+            svg()
+                .path(ActionRingIcon::ArrowLeft.asset_path())
+                .size(px(20.0))
+                .flex_none()
+                .text_color(pal.text_primary),
+        )
+        .focus_visible(move |style| style.focus_ring(pal))
+        .on_click(move |_, _, cx| {
+            view.update(cx, |panel, cx| {
+                panel.show_folder(None);
+                cx.notify();
+            });
+        })
 }
 
 fn slot_button(
@@ -350,12 +453,7 @@ fn slot_button(
         || tr!("action_ring.empty_slot").to_string(),
         |entry| entry_caption(entry).to_string(),
     );
-    let icon_path = entry.map(|entry| {
-        entry.custom_icon().map_or_else(
-            || action_icon_path(entry.action()),
-            ActionRingIcon::asset_path,
-        )
-    });
+    let icon_path = entry.map(entry_icon_path);
     let accessible_label = label.clone();
     let selected_view = view.clone();
 
@@ -412,10 +510,21 @@ fn slot_button(
 /// verbatim, or its action's localized name. The agent makes the same choice
 /// for the ring itself, so the preview and the ring name a slot alike.
 fn entry_caption(entry: &ActionRingEntry) -> SharedString {
-    entry.custom_label().map_or_else(
-        || localized_action_label(entry.action()),
-        |label| SharedString::from(label.to_owned()),
-    )
+    match (entry.custom_label(), entry.action()) {
+        (Some(label), _) => SharedString::from(label.to_owned()),
+        (None, Some(action)) => localized_action_label(action),
+        (None, None) => tr!("action_ring.folder"),
+    }
+}
+
+/// The glyph a populated slot shows in the preview: the user's icon, else
+/// its action's, else the folder glyph.
+fn entry_icon_path(entry: &ActionRingEntry) -> &'static str {
+    match (entry.custom_icon(), entry.action()) {
+        (Some(icon), _) => icon.asset_path(),
+        (None, Some(action)) => action_icon_path(action),
+        (None, None) => ActionRingIcon::Folder.asset_path(),
+    }
 }
 
 #[cfg(test)]
