@@ -1,11 +1,49 @@
 //! Actions Ring settings and editor scope for the selected device.
 
 use openlogi_core::binding::{
-    ActionRingConfig, ActionRingIcon, ActionRingLayout, ActionRingSize, ActionRingSlot, RingAction,
+    ActionRingConfig, ActionRingFolder, ActionRingIcon, ActionRingLayout, ActionRingSize,
+    ActionRingSlot, RingAction,
 };
 
 use super::events::StateEvents;
 use super::{AppState, DeviceKey, DeviceRecord, StateEvent};
+
+/// Where an Actions Ring edit lands: a slot of the ring itself, or a slot of
+/// the folder one of its slots holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingSlotPath {
+    /// The ring slot holding the folder edited, or `None` for the ring.
+    pub folder: Option<ActionRingSlot>,
+    /// The slot edited.
+    pub slot: ActionRingSlot,
+}
+
+impl RingSlotPath {
+    /// A slot of the ring itself.
+    #[must_use]
+    pub const fn top(slot: ActionRingSlot) -> Self {
+        Self { folder: None, slot }
+    }
+
+    /// Apply `in_ring` to the ring when this path is one of its own slots,
+    /// or `in_folder` to the folder it names. A folder that is gone — the
+    /// slot was given an action meanwhile — takes no edit.
+    fn edit(
+        self,
+        layout: &mut ActionRingLayout,
+        in_ring: impl FnOnce(&mut ActionRingLayout),
+        in_folder: impl FnOnce(&mut ActionRingFolder),
+    ) {
+        match self.folder {
+            None => in_ring(layout),
+            Some(folder) => {
+                if let Some(folder) = layout.folder_mut(folder) {
+                    in_folder(folder);
+                }
+            }
+        }
+    }
+}
 
 impl AppState {
     /// Actions Ring settings for the active device, including its implicit
@@ -62,8 +100,30 @@ impl AppState {
         slot: ActionRingSlot,
         action: Option<RingAction>,
     ) -> StateEvents {
+        self.commit_action_ring_path(RingSlotPath::top(slot), action)
+    }
+
+    /// Replace or clear one slot of the open layout or of one of its folders.
+    pub fn commit_action_ring_path(
+        &mut self,
+        path: RingSlotPath,
+        action: Option<RingAction>,
+    ) -> StateEvents {
         self.edit_action_ring_layout("Actions Ring slot", |layout| {
-            layout.set_action(slot, action);
+            let folder_action = action.clone();
+            path.edit(
+                layout,
+                |ring| ring.set_action(path.slot, action),
+                |folder| folder.set_action(path.slot, folder_action),
+            );
+        })
+    }
+
+    /// Turn one slot of the open layout into a folder. A slot that already
+    /// is one keeps what it holds.
+    pub fn commit_action_ring_folder(&mut self, slot: ActionRingSlot) -> StateEvents {
+        self.edit_action_ring_layout("Actions Ring folder", |layout| {
+            layout.set_folder(slot);
         })
     }
 
@@ -73,8 +133,39 @@ impl AppState {
         slot: ActionRingSlot,
         icon: Option<ActionRingIcon>,
     ) -> StateEvents {
+        self.commit_action_ring_path_icon(RingSlotPath::top(slot), icon)
+    }
+
+    /// Set or restore the derived icon for one slot of the open layout or of
+    /// one of its folders.
+    pub fn commit_action_ring_path_icon(
+        &mut self,
+        path: RingSlotPath,
+        icon: Option<ActionRingIcon>,
+    ) -> StateEvents {
         self.edit_action_ring_layout("Actions Ring icon", |layout| {
-            layout.set_icon(slot, icon);
+            path.edit(
+                layout,
+                |ring| ring.set_icon(path.slot, icon),
+                |folder| folder.set_icon(path.slot, icon),
+            );
+        })
+    }
+
+    /// Name one slot of the open layout or of one of its folders, or with
+    /// `None` restore the name its content gives it.
+    pub fn commit_action_ring_label(
+        &mut self,
+        path: RingSlotPath,
+        label: Option<String>,
+    ) -> StateEvents {
+        self.edit_action_ring_layout("Actions Ring label", |layout| {
+            let folder_label = label.clone();
+            path.edit(
+                layout,
+                |ring| ring.set_label(path.slot, label),
+                |folder| folder.set_label(path.slot, folder_label),
+            );
         })
     }
 
