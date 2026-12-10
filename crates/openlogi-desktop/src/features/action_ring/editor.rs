@@ -1,4 +1,7 @@
-//! Categorized action, shortcut, path, and icon editor for one ring slot.
+//! Categorized action, shortcut, path, folder, name, and icon editor for one
+//! ring slot.
+
+use std::rc::Rc;
 
 use gpui::{
     Entity, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle,
@@ -15,9 +18,10 @@ use openlogi_core::binding::{
 };
 
 use super::action_icons::action_icon_path;
+use super::entry_caption;
 use crate::features::binding_editor::editor_section;
 use crate::features::keyboard::editors::PowerUserKind;
-use crate::state::AppState;
+use crate::state::{AppState, RingSlotPath};
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{MenuRow, control_input};
 use crate::ui::theme::{self, Palette, Typography as _};
@@ -35,19 +39,34 @@ pub(super) struct PowerUserInputs {
     pub(super) shell_command: Entity<InputState>,
 }
 
+/// Every text input of the slot editor.
+pub(super) struct SlotInputs {
+    pub(super) application: Entity<InputState>,
+    pub(super) shortcut: Entity<InputState>,
+    /// The slot's name, which a folder especially needs.
+    pub(super) label: Entity<InputState>,
+    pub(super) power_user: PowerUserInputs,
+}
+
+/// Show the selected slot's folder in the preview.
+pub(super) type OpenFolder = Rc<dyn Fn(&mut gpui::App)>;
+
 pub(super) fn action_library(
-    slot: ActionRingSlot,
+    path: RingSlotPath,
     current: Option<&ActionRingEntry>,
-    application_input: &Entity<InputState>,
-    shortcut_input: &Entity<InputState>,
-    power_user: &PowerUserInputs,
+    inputs: &SlotInputs,
+    open_folder: &OpenFolder,
     library_scroll: &ScrollHandle,
     pal: Palette,
 ) -> impl IntoElement {
-    let current_action = current.map(ActionRingEntry::action).cloned();
-    let current_label = current_action
-        .as_ref()
-        .map_or_else(|| tr!("action_ring.empty_slot"), localized_action_label);
+    let slot = path.slot;
+    let current_action = current.and_then(ActionRingEntry::action).cloned();
+    let is_folder = current.is_some_and(|entry| entry.folder().is_some());
+    let current_label = current.map_or_else(|| tr!("action_ring.empty_slot"), entry_caption);
+    let default_icon = match &current_action {
+        Some(action) => action_icon_path(action),
+        None => ActionRingIcon::Folder.asset_path(),
+    };
 
     v_flex()
         .debug_selector(|| "ring-slot-editor".into())
@@ -76,7 +95,7 @@ pub(super) fn action_library(
                             Button::new("ring-clear-slot")
                                 .compact()
                                 .label(tr!("action_ring.clear_slot"))
-                                .on_click(move |_, _, cx| commit_slot(slot, None, cx)),
+                                .on_click(move |_, _, cx| commit_slot(path, None, cx)),
                         ),
                 )
                 .child(
@@ -90,19 +109,26 @@ pub(super) fn action_library(
             v_flex()
                 .p_1p5()
                 .pb(px(LIBRARY_FADE_H))
-                .when_some(current_action.as_ref(), |library, action| {
-                    library.child(icon_editor(
-                        slot,
-                        action,
-                        current.and_then(ActionRingEntry::custom_icon),
-                        pal,
-                    ))
+                // Folders are one level deep, so a folder's own slots offer
+                // no folder.
+                .when(path.folder.is_none(), |library| {
+                    library.child(folder_editor(slot, is_folder, open_folder, pal))
                 })
-                .child(path_editor(slot, application_input, pal))
+                .when(current.is_some(), |library| {
+                    library
+                        .child(label_editor(path, &inputs.label, pal))
+                        .child(icon_editor(
+                            path,
+                            default_icon,
+                            current.and_then(ActionRingEntry::custom_icon),
+                            pal,
+                        ))
+                })
+                .child(path_editor(path, &inputs.application, pal))
                 .child(text_action_editor(
-                    slot,
+                    path,
                     PowerUserKind::TypeText,
-                    &power_user.type_text,
+                    &inputs.power_user.type_text,
                     pal,
                 ))
                 // RunAppleScript has no execution path outside macOS
@@ -111,19 +137,19 @@ pub(super) fn action_library(
                 // letting a binding be saved that silently never fires.
                 .when(cfg!(target_os = "macos"), |library| {
                     library.child(text_action_editor(
-                        slot,
+                        path,
                         PowerUserKind::RunAppleScript,
-                        &power_user.applescript,
+                        &inputs.power_user.applescript,
                         pal,
                     ))
                 })
                 .child(text_action_editor(
-                    slot,
+                    path,
                     PowerUserKind::RunShellCommand,
-                    &power_user.shell_command,
+                    &inputs.power_user.shell_command,
                     pal,
                 ))
-                .children(action_sections(slot, current_action.as_ref(), pal)),
+                .children(action_sections(path, current_action.as_ref(), pal)),
             library_scroll,
             pal,
         ))
@@ -136,7 +162,100 @@ pub(super) fn action_library(
                 .border_color(pal.border)
                 .px_1p5()
                 .pb_2()
-                .child(shortcut_editor(slot, shortcut_input, pal)),
+                .child(shortcut_editor(path, &inputs.shortcut, pal)),
+        )
+}
+
+/// Make a ring slot a folder, and once it is one, open it to fill its slots.
+fn folder_editor(
+    slot: ActionRingSlot,
+    is_folder: bool,
+    open_folder: &OpenFolder,
+    pal: Palette,
+) -> impl IntoElement {
+    let open_folder = open_folder.clone();
+    let label = tr!("action_ring.folder");
+    v_flex()
+        .debug_selector(|| "ring-folder-editor".into())
+        .gap_1()
+        .child(editor_section(label.clone(), pal))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        MenuRow::new("ring-make-folder")
+                            .role(Role::MenuItem)
+                            .aria_label(label.clone())
+                            .selected(is_folder)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        svg()
+                                            .path(ActionRingIcon::Folder.asset_path())
+                                            .size_4()
+                                            .flex_none()
+                                            .text_color(pal.text_muted),
+                                    )
+                                    .child(label),
+                            )
+                            .when(is_folder, |row| {
+                                row.child(
+                                    Icon::new(IconName::Check)
+                                        .size_3()
+                                        .text_color(rgb(theme::ACCENT_BLUE)),
+                                )
+                            })
+                            .on_click(move |_, _, cx| {
+                                AppState::apply(cx, |state| {
+                                    state.commit_action_ring_folder(slot)
+                                });
+                            }),
+                    ),
+                )
+                .when(is_folder, |row| {
+                    row.child(
+                        Button::new("ring-open-folder")
+                            .debug_selector(|| "ring-open-folder".into())
+                            .compact()
+                            .label(tr!("common.open"))
+                            .on_click(move |_, _, cx| open_folder(cx)),
+                    )
+                }),
+        )
+}
+
+/// Name a populated slot. An empty name gives back the one its content
+/// gives it.
+fn label_editor(path: RingSlotPath, input: &Entity<InputState>, pal: Palette) -> impl IntoElement {
+    let submit_input = input.clone();
+    v_flex()
+        .gap_1()
+        .child(editor_section(tr!("common.rename"), pal))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(control_input(input).cleanable(true)),
+                )
+                .child(
+                    Button::new("ring-save-label")
+                        .compact()
+                        .label(tr!("common.save"))
+                        .on_click(move |_, _, cx| {
+                            let text = submit_input.read(cx).value().trim().to_string();
+                            let label = (!text.is_empty()).then_some(text);
+                            AppState::apply(cx, |state| {
+                                state.commit_action_ring_label(path, label)
+                            });
+                        }),
+                ),
         )
 }
 
@@ -191,12 +310,11 @@ fn action_rows_scroller(
 }
 
 fn icon_editor(
-    slot: ActionRingSlot,
-    action: &Action,
+    path: RingSlotPath,
+    default_path: &'static str,
     current: Option<ActionRingIcon>,
     pal: Palette,
 ) -> impl IntoElement {
-    let default_path = action_icon_path(action);
     let default = icon_button(
         "ring-default-icon",
         default_path,
@@ -204,7 +322,7 @@ fn icon_editor(
         current.is_none(),
         pal,
     )
-    .on_click(move |_, _, cx| commit_icon(slot, None, cx));
+    .on_click(move |_, _, cx| commit_icon(path, None, cx));
 
     v_flex()
         .gap_1()
@@ -222,7 +340,7 @@ fn icon_editor(
                             current == Some(icon),
                             pal,
                         )
-                        .on_click(move |_, _, cx| commit_icon(slot, Some(icon), cx))
+                        .on_click(move |_, _, cx| commit_icon(path, Some(icon), cx))
                     }),
             ),
         )
@@ -244,7 +362,7 @@ fn icon_button(
 }
 
 fn shortcut_editor(
-    slot: ActionRingSlot,
+    path: RingSlotPath,
     input: &Entity<InputState>,
     pal: Palette,
 ) -> impl IntoElement {
@@ -269,14 +387,14 @@ fn shortcut_editor(
                         .on_click(move |_, _, cx| {
                             let shortcut = submit_input.read(cx).value().to_string();
                             if let Ok(combo) = shortcut.parse::<KeyCombo>() {
-                                commit_action(slot, Action::CustomShortcut(combo), cx);
+                                commit_action(path, Action::CustomShortcut(combo), cx);
                             }
                         }),
                 ),
         )
 }
 
-fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -> impl IntoElement {
+fn path_editor(path: RingSlotPath, input: &Entity<InputState>, pal: Palette) -> impl IntoElement {
     let submit_input = input.clone();
     v_flex()
         .gap_1()
@@ -298,9 +416,9 @@ fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -
                         .compact()
                         .label(tr!("common.add"))
                         .on_click(move |_, _, cx| {
-                            let path = submit_input.read(cx).value().to_string();
-                            if let Ok(target) = ApplicationTarget::new(path, "") {
-                                commit_action(slot, Action::OpenApplication(target), cx);
+                            let target = submit_input.read(cx).value().to_string();
+                            if let Ok(target) = ApplicationTarget::new(target, "") {
+                                commit_action(path, Action::OpenApplication(target), cx);
                             }
                         }),
                 ),
@@ -311,7 +429,7 @@ fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -
 /// RunShellCommand — each is one text field committed as its own [`Action`]
 /// variant, the same shape as [`shortcut_editor`]/[`path_editor`].
 fn text_action_editor(
-    slot: ActionRingSlot,
+    path: RingSlotPath,
     kind: PowerUserKind,
     input: &Entity<InputState>,
     pal: Palette,
@@ -336,7 +454,7 @@ fn text_action_editor(
                         .on_click(move |_, _, cx| {
                             let text = submit_input.read(cx).value().to_string();
                             if let Some(action) = power_user_action(kind, text) {
-                                commit_action(slot, action, cx);
+                                commit_action(path, action, cx);
                             }
                         }),
                 ),
@@ -362,7 +480,7 @@ fn power_user_action(kind: PowerUserKind, text: String) -> Option<Action> {
 }
 
 fn action_sections(
-    slot: ActionRingSlot,
+    path: RingSlotPath,
     current: Option<&Action>,
     pal: Palette,
 ) -> impl Iterator<Item = impl IntoElement> {
@@ -405,7 +523,7 @@ fn action_sections(
                         )
                     })
                     .on_click(move |_, _, cx| {
-                        commit_action(slot, action_to_commit.clone(), cx);
+                        commit_action(path, action_to_commit.clone(), cx);
                     })
             }))
     })
@@ -430,19 +548,19 @@ fn ring_catalog() -> Vec<(Category, Vec<Action>)> {
     sections
 }
 
-fn commit_action(slot: ActionRingSlot, action: Action, cx: &mut gpui::App) {
+fn commit_action(path: RingSlotPath, action: Action, cx: &mut gpui::App) {
     let Ok(action) = RingAction::new(action) else {
         return;
     };
-    commit_slot(slot, Some(action), cx);
+    commit_slot(path, Some(action), cx);
 }
 
-fn commit_slot(slot: ActionRingSlot, action: Option<RingAction>, cx: &mut gpui::App) {
-    AppState::apply(cx, |state| state.commit_action_ring_slot(slot, action));
+fn commit_slot(path: RingSlotPath, action: Option<RingAction>, cx: &mut gpui::App) {
+    AppState::apply(cx, |state| state.commit_action_ring_path(path, action));
 }
 
-fn commit_icon(slot: ActionRingSlot, icon: Option<ActionRingIcon>, cx: &mut gpui::App) {
-    AppState::apply(cx, |state| state.commit_action_ring_icon(slot, icon));
+fn commit_icon(path: RingSlotPath, icon: Option<ActionRingIcon>, cx: &mut gpui::App) {
+    AppState::apply(cx, |state| state.commit_action_ring_path_icon(path, icon));
 }
 
 #[cfg(test)]
@@ -457,21 +575,19 @@ mod tests {
     /// The slot editor as the panel lays it out, editing a slot that holds an
     /// action so the icon grid is shown too.
     struct SlotEditorView {
-        application: Entity<InputState>,
-        shortcut: Entity<InputState>,
-        power_user: PowerUserInputs,
+        inputs: SlotInputs,
         library_scroll: ScrollHandle,
     }
 
     impl Render for SlotEditorView {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let cut = RingAction::new(Action::Cut).expect("Cut is a ring action");
+            let open_folder: OpenFolder = Rc::new(|_| {});
             h_flex().w(px(640.0)).items_start().child(action_library(
-                ActionRingSlot::Top,
+                RingSlotPath::top(ActionRingSlot::Top),
                 Some(&ActionRingEntry::new(cut)),
-                &self.application,
-                &self.shortcut,
-                &self.power_user,
+                &self.inputs,
+                &open_folder,
                 &self.library_scroll,
                 theme::palette(cx),
             ))
@@ -592,12 +708,15 @@ mod tests {
             move |window, cx| {
                 let mut input = || cx.new(|cx| InputState::new(window, cx));
                 SlotEditorView {
-                    application: input(),
-                    shortcut: input(),
-                    power_user: PowerUserInputs {
-                        type_text: input(),
-                        applescript: input(),
-                        shell_command: input(),
+                    inputs: SlotInputs {
+                        application: input(),
+                        shortcut: input(),
+                        label: input(),
+                        power_user: PowerUserInputs {
+                            type_text: input(),
+                            applescript: input(),
+                            shell_command: input(),
+                        },
                     },
                     library_scroll,
                 }
