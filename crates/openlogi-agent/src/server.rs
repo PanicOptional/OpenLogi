@@ -13,7 +13,9 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use openlogi_agent_core::action_ring::{ActionRingActivation, ActionRingManager};
+use openlogi_agent_core::action_ring::{
+    ActionRingActivation, ActionRingChoice, ActionRingManager,
+};
 use openlogi_agent_core::backlight_overlay::BacklightOverlayManager;
 use openlogi_agent_core::event_monitor::SharedEventMonitor;
 use openlogi_agent_core::observable::ObservableState;
@@ -554,8 +556,8 @@ impl Agent for AgentServer {
         session_id: u64,
         slot: ActionRingSlot,
     ) -> Result<(), ActionRingCommandError> {
-        let activation = self.action_ring.activate(session_id, slot)?;
-        run_ring_activation(&self.dispatcher, &self.ring_haptics, session_id, activation);
+        let choice = self.action_ring.activate(session_id, slot)?;
+        apply_ring_choice(&self.dispatcher, &self.ring_haptics, choice);
         Ok(())
     }
 
@@ -601,9 +603,36 @@ impl Agent for AgentServer {
     }
 }
 
-/// Run the action a ring session closed on, whether a click on the overlay
-/// or the release of a held trigger chose it, and confirm it with a buzz.
-pub(crate) fn run_ring_activation(
+/// Carry out what choosing a ring slot did, whether a click on the overlay or
+/// the release of a held trigger chose it: run its action, hand the haptic
+/// session over to an opened folder, or end it for a ring that closed.
+pub(crate) fn apply_ring_choice(
+    dispatcher: &ActionDispatcher,
+    haptics: &RingHapticPlayer,
+    choice: ActionRingChoice,
+) {
+    match choice {
+        ActionRingChoice::Run {
+            session_id,
+            activation,
+        } => run_ring_activation(dispatcher, haptics, session_id, activation),
+        ActionRingChoice::OpenedFolder {
+            closed,
+            opened,
+            haptic_route,
+        } => {
+            haptics.end_session(closed);
+            haptics.begin_session(opened, haptic_route.clone());
+            // After the handover: arming the new session clears the play
+            // slot, which would drop a buzz queued before it.
+            haptics.play(haptic_route, HapticWaveform::SubtleCollision, "folder");
+        }
+        ActionRingChoice::Closed { session_id } => haptics.end_session(session_id),
+    }
+}
+
+/// Run the action a ring session closed on, and confirm it with a buzz.
+fn run_ring_activation(
     dispatcher: &ActionDispatcher,
     haptics: &RingHapticPlayer,
     session_id: u64,

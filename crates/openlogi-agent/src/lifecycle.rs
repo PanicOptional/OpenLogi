@@ -639,15 +639,9 @@ impl Running {
             ActionRingRelease::Cancelled { session_id } => {
                 self.ring_haptics.end_session(session_id);
             }
-            ActionRingRelease::Activated {
-                session_id,
-                activation,
-            } => server::run_ring_activation(
-                &self.inputs.dispatcher,
-                &self.ring_haptics,
-                session_id,
-                activation,
-            ),
+            ActionRingRelease::Chose(choice) => {
+                server::apply_ring_choice(&self.inputs.dispatcher, &self.ring_haptics, choice);
+            }
         }
     }
 
