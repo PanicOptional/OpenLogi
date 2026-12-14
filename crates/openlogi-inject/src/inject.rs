@@ -307,6 +307,14 @@ fn held_keys(combo: &KeyCombo, held: HeldKeys) -> Vec<HeldKey> {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn held_keys_for_modifiers(mods: Modifiers) -> Vec<HeldKey> {
     let mut keys = Vec::with_capacity(4);
+    // On Windows, Alt goes down first and therefore comes up last. Alt
+    // released while Control is still down reads as a lone Alt tap to ribbon
+    // UIs such as AutoCAD's and opens their key tips; Alt released after
+    // Control does not.
+    #[cfg(target_os = "windows")]
+    if mods.contains(Modifiers::OPTION) {
+        keys.push(HeldKey::Alt);
+    }
     #[cfg(target_os = "macos")]
     if mods.contains(Modifiers::COMMAND) || mods.contains(Modifiers::SUPER) {
         keys.push(HeldKey::Command);
@@ -322,6 +330,7 @@ fn held_keys_for_modifiers(mods: Modifiers) -> Vec<HeldKey> {
     if mods.contains(Modifiers::SHIFT) {
         keys.push(HeldKey::Shift);
     }
+    #[cfg(not(target_os = "windows"))]
     if mods.contains(Modifiers::OPTION) {
         keys.push(HeldKey::Alt);
     }
@@ -1238,6 +1247,21 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn bare(label: &str) -> HeldChordKind {
         HeldChordKind::Modifiers(label.parse().expect("test modifier set must be valid"))
+    }
+
+    /// A Windows hold presses Alt before Control, so Alt comes up last.
+    /// Alt released while Control is still down opens ribbon key tips, as in
+    /// AutoCAD.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hold_presses_alt_before_control() {
+        let mut output = HeldOutput::default();
+        let hold = bare("Ctrl+Alt");
+        let pressed = output.transition_around(None, Some(&hold), &[]);
+        assert_eq!(pressed.down, [HeldKey::Alt, HeldKey::Control]);
+        let released = output.transition_around(Some(&hold), None, &[]);
+        // `windows::hold_keys` posts an up transition in reverse.
+        assert_eq!(released.up, [HeldKey::Alt, HeldKey::Control]);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

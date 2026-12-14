@@ -545,8 +545,14 @@ fn combo_inputs(
     Some(chord_inputs(key, &combo_modifiers(combo), layout, down))
 }
 
+/// Alt comes first so it is released last, as a held chord's is (see
+/// `held_keys_for_modifiers`): Alt released while Control is still down opens
+/// ribbon key tips.
 fn combo_modifiers(combo: &KeyCombo) -> Vec<u16> {
     let mut modifiers = Vec::new();
+    if combo.has_option() {
+        modifiers.push(VK_MENU);
+    }
     if combo.has_command() {
         modifiers.push(VK_CONTROL);
     }
@@ -555,9 +561,6 @@ fn combo_modifiers(combo: &KeyCombo) -> Vec<u16> {
     }
     if combo.has_control() && !modifiers.contains(&VK_CONTROL) {
         modifiers.push(VK_CONTROL);
-    }
-    if combo.has_option() {
-        modifiers.push(VK_MENU);
     }
     if combo.has_super() {
         modifiers.push(VK_LWIN);
