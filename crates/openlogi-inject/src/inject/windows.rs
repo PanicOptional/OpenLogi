@@ -575,12 +575,34 @@ pub(super) fn hold_keys(keys: &[HeldKey], phase: KeyPhase) {
         .iter()
         .filter_map(|key| held_key(*key, layout))
         .collect();
-    let key_up = phase == KeyPhase::Up;
-    let mut inputs: Vec<_> = keys.iter().map(|key| key_input(*key, key_up)).collect();
-    if key_up {
-        inputs.reverse();
+    send_inputs(&hold_inputs(&keys, phase == KeyPhase::Up));
+}
+
+/// An unassigned virtual key, posted only to mask an Alt release (see
+/// [`hold_inputs`]). AutoHotkey's menu mask key uses the same code.
+const VK_MENU_MASK: u16 = 0xE8;
+
+/// The key events for one held-chord edge: `keys` in order going down, in
+/// reverse coming up.
+///
+/// A held Alt is released right after a tap of [`VK_MENU_MASK`]. Without it,
+/// an Alt release whose hold carried no key of its own reads as a lone Alt
+/// tap to ribbon UIs, such as AutoCAD's, which then open their key tips
+/// even though the user typed keys on the keyboard during the hold.
+fn hold_inputs(keys: &[Key], key_up: bool) -> Vec<INPUT> {
+    if !key_up {
+        return keys.iter().map(|&key| key_input(key, false)).collect();
     }
-    send_inputs(&inputs);
+    let mask = Key::plain(VK_MENU_MASK);
+    let mut inputs = Vec::with_capacity(keys.len() + 2);
+    for &key in keys.iter().rev() {
+        if key.vk == VK_MENU {
+            inputs.push(key_input(mask, false));
+            inputs.push(key_input(mask, true));
+        }
+        inputs.push(key_input(key, true));
+    }
+    inputs
 }
 
 /// The key a held chord posts for `key` under `layout`.
@@ -922,6 +944,29 @@ mod tests {
                 (ki.wVk, ki.dwFlags & KEYEVENTF_KEYUP != 0)
             })
             .collect()
+    }
+
+    /// A held Alt comes up right after a tap of the mask key, so ribbon UIs
+    /// such as AutoCAD's do not read the release as a lone Alt tap and open
+    /// key tips. The press is unchanged.
+    #[test]
+    fn held_alt_release_is_masked() {
+        let keys = [Key::plain(VK_MENU), Key::plain(VK_CONTROL)];
+        assert_eq!(
+            edges(&hold_inputs(&keys, false)),
+            [(VK_MENU, false), (VK_CONTROL, false)]
+        );
+        assert_eq!(
+            edges(&hold_inputs(&keys, true)),
+            [
+                (VK_CONTROL, true),
+                (VK_MENU_MASK, false),
+                (VK_MENU_MASK, true),
+                (VK_MENU, true),
+            ]
+        );
+        let shift = [Key::plain(VK_SHIFT)];
+        assert_eq!(edges(&hold_inputs(&shift, true)), [(VK_SHIFT, true)]);
     }
 
     /// A modifier already down stays out of both edges of a tapped chord,
